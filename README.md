@@ -77,6 +77,7 @@ jr move PROJ-123 "In Review"
 jr comment PROJ-123 "Deployed to staging"
 jr comment PROJ-123 --body-file report.md      # markdown → native ADF
 cat report.md | jr comment PROJ-123            # ...or from stdin
+jr comment PROJ-123 "@[Rod Hardcastle] could you take another look?"   # mention
 jr view PROJ-123
 jr attachment PROJ-123 2739501 --output sample.xml   # download one attachment
 jr help
@@ -100,7 +101,7 @@ new ticket — pipe it to `jq`
 | `fields [--project K] [--type "T"]` | List createable fields for a project + issue type (required first) with field ids and, for selects, option id/label pairs. No existing ticket needed. `--json` supported. |
 | `start [TICKET]` | Start work: reach In Progress in one hop, or via Ready when Jira blocks the direct jump. Claims the ticket; handles the CapEx gate. |
 | `move <TICKET> <STATUS>` | Transition a ticket (moving to In Progress claims it for you; errors if owned by someone else). |
-| `comment <TICKET> [TEXT]` | Add a comment. Markdown (headings, code, lists, bold, inline code) renders as native ADF. Body from `TEXT`, `--body-file <path>`, or stdin. |
+| `comment <TICKET> [TEXT]` | Add a comment. Markdown (headings, code, lists, bold, inline code) renders as native ADF. Body from `TEXT`, `--body-file <path>`, or stdin. `@[<name>]` / `@<email>` mentions a user — see [Mentions](#mentions). |
 | `view [TICKET]` | Show a ticket's fields and full rendered description, plus its attachments (id, filename, type, size, download URL). `--json` carries them in an `attachments` array. |
 | `attachment <TICKET> <ID\|FILENAME> --output <PATH>` | Download one attachment (read-only — no upload/delete). Selector is the attachment id or its unique filename; see [Attachments](#attachments). |
 | `resolve [--force] [TICKET]` | Move to review, then fill the review template comment from the current branch's PR. |
@@ -134,6 +135,39 @@ through stdout — which is also what keeps `jr.ps1` from corrupting them.
 Missing selectors, ambiguous filenames, HTTP errors, and transfers that break
 mid-download all fail with a non-zero exit and leave no partial output file.
 Upload and delete are out of scope; manage those in the Jira UI.
+
+## Mentions
+
+`jr comment` turns a mention token into a real ADF `mention` node, so Jira
+notifies that person — a plain `@Rod` in the text notifies nobody:
+
+```bash
+jr comment PROJ-123 "@[Rod Hardcastle] comments addressed in PR #4669, could you take another look?"
+jr comment PROJ-123 "@[rod.hardcastle@xe.com] the same person, by email"
+jr comment PROJ-123 "@rod.hardcastle@xe.com a bare email needs no brackets"
+jr comment PROJ-123 --body-file note.md          # same syntax in a file or on stdin
+```
+
+`@[<query>]` matches the display name or email as a case-insensitive substring,
+the same way `jr assign` does, via `GET /user/search` — the person being
+mentioned need not be assignable to the ticket — and the match must be unique.
+`@<email>` is shorthand for `@[<email>]`. Every other `@` (`@word`,
+`@org/team`) stays literal, and so does any `@` inside inline code or a fenced
+block — wrap an email address in inline code (`foo@example.com`) when it is
+not meant as a mention.
+
+A mention that matches nobody, matches several users, or whose lookup fails
+makes `jr comment` exit non-zero and post nothing, so a typo never lands as
+plain text:
+
+```
+jr: no user matching mention '@[Rod Hardcastle]'
+jr: mention '@[Hardcastle]' matches multiple users:
+  Rod Hardcastle <rod.hardcastle@xe.com>
+  Daniel Hardcastle <dan@xe.com>
+```
+
+`jr comments` renders such a mention as `@Rod Hardcastle`.
 
 ## Review workflow
 
