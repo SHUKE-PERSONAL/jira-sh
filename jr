@@ -203,6 +203,81 @@ except Exception:
   fi
 }
 
+# Resolve the mention tokens in $JR_MD to Jira users and print a JSON map
+# {query: {"id": <accountId>, "name": <displayName>}} on stdout, resolving each
+# distinct query once. Token grammar (mirrored in _jr_md_to_adf_body):
+#   @[<query>]  display name or email, case-insensitive substring match, unique
+#   @<email>    shorthand for @[<email>]
+# Fenced blocks and inline code spans are skipped — there is nothing to notify
+# there, and a token in code must stay literal instead of failing the comment.
+# Uses GET /user/search (not the assignable search): the person being mentioned
+# need not be assignable to the ticket. Exits non-zero with the reason on stderr
+# for no match, several matches (candidate list as in jr assign) or a failed
+# lookup; cmd_comment runs this before posting, so a bad mention posts nothing.
+_jr_resolve_mentions() {
+  JIRA_BASE="$JIRA_BASE" JIRA_EMAIL="$JIRA_EMAIL" JIRA_TOKEN="$JIRA_TOKEN" \
+  JR_MD="${JR_MD:-}" python3 <<'PYEOF'
+import json, os, re, subprocess, sys
+from urllib.parse import quote
+
+base  = os.environ["JIRA_BASE"].rstrip("/")
+email = os.environ["JIRA_EMAIL"]
+token = os.environ["JIRA_TOKEN"]
+text  = os.environ.get("JR_MD", "")
+
+MENTION_RE = re.compile(r"@\[([^\]\n]+)\]|@([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})")
+FENCE_RE   = re.compile(r"^[ \t]{0,3}(?:```|~~~)[^\n]*\n.*?(?:^[ \t]{0,3}(?:```|~~~)[^\n]*$|\Z)", re.S | re.M)
+CODE_RE    = re.compile(r"`[^`\n]*`")
+
+literal = [m.span() for m in FENCE_RE.finditer(text)] + [m.span() for m in CODE_RE.finditer(text)]
+
+queries = []
+for m in MENTION_RE.finditer(text):
+    if any(a <= m.start() < b for a, b in literal):
+        continue
+    q = (m.group(1) if m.group(1) is not None else m.group(2)).strip()
+    if q and q not in queries:
+        queries.append(q)
+
+if not queries:
+    print("{}")
+    sys.exit(0)
+
+def get(path):
+    r = subprocess.run(
+        ["curl", "-s", "-w", "\n%{http_code}", "--user", f"{email}:{token}",
+         "-H", "Accept: application/json", f"{base}/rest/api/3{path}"],
+        capture_output=True, text=True)
+    body, _, code = r.stdout.rpartition("\n")
+    if r.returncode != 0 or not code.startswith("2"):
+        raise RuntimeError((f"HTTP {code or '000'} " + (body.strip() or r.stderr.strip()))[:220])
+    return json.loads(body or "[]")
+
+resolved = {}
+for q in queries:
+    try:
+        users = get(f"/user/search?query={quote(q)}&maxResults=50")
+    except Exception as exc:
+        sys.stderr.write(f"jr: failed to look up users for mention '@[{q}]': {exc}\n")
+        sys.exit(1)
+    needle = q.lower()
+    matches = [u for u in users
+               if needle in u.get("displayName", "").lower()
+               or needle in (u.get("emailAddress") or "").lower()]
+    if not matches:
+        sys.stderr.write(f"jr: no user matching mention '@[{q}]'\n")
+        sys.exit(1)
+    if len(matches) > 1:
+        sys.stderr.write(f"jr: mention '@[{q}]' matches multiple users:\n")
+        for u in matches:
+            sys.stderr.write(f"  {u.get('displayName', '?')} <{u.get('emailAddress', '')}>\n")
+        sys.exit(1)
+    resolved[q] = {"id": matches[0]["accountId"], "name": matches[0].get("displayName", q)}
+
+print(json.dumps(resolved))
+PYEOF
+}
+
 # Convert the markdown in $JR_MD into a Jira comment body: {"body": <adf doc>}
 # on stdout. Reuses the general converter shape embedded in cmd_create/cmd_edit
 # (paragraphs, headings, fenced/indented codeBlock, inline code, strong/em with
@@ -212,7 +287,39 @@ except Exception:
 # (not stdin): `python3 <<'PYEOF'` already consumes stdin for the script itself.
 _jr_md_to_adf_body() {
   python3 <<'PYEOF'
-import json, os, sys
+import json, os, re, sys
+
+# Mention token grammar — kept in sync with _jr_resolve_mentions. Only tokens
+# that carry a resolved accountId become mention nodes; every other '@' stays
+# literal text. JR_MENTIONS is the resolver's {query: {id, name}} map.
+_MENTION_RE = re.compile(r"@\[([^\]\n]+)\]|@([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,})")
+try:
+    _RESOLVED = json.loads(os.environ.get("JR_MENTIONS") or "{}")
+except ValueError:
+    _RESOLVED = {}
+
+def _mention_nodes(text, protected=()):
+    """Split text at resolved mention tokens: text, [mention,] text, ...
+    No token is found (the common case) → the one original text node. Tokens
+    inside `protected` spans stay literal (plain-text fallback's code/fence)."""
+    nodes, pos = [], 0
+    for m in _MENTION_RE.finditer(text):
+        if any(a <= m.start() < b for a, b in protected):
+            continue
+        q = (m.group(1) if m.group(1) is not None else m.group(2)).strip()
+        hit = _RESOLVED.get(q)
+        if not hit:
+            continue
+        if m.start() > pos:
+            nodes.append({"type": "text", "text": text[pos:m.start()]})
+        nodes.append({"type": "mention",
+                      "attrs": {"id": hit["id"], "text": "@" + hit["name"]}})
+        pos = m.end()
+    if not nodes:
+        return [{"type": "text", "text": text}] if text else []
+    if pos < len(text):
+        nodes.append({"type": "text", "text": text[pos:]})
+    return nodes
 
 def _inline(tokens):
     out = []
@@ -220,7 +327,7 @@ def _inline(tokens):
         t = tok.get("type")
         if t == "text":
             if tok.get("raw"):
-                out.append({"type": "text", "text": tok["raw"]})
+                out.extend(_mention_nodes(tok["raw"]))
         elif t == "codespan":
             if tok.get("raw"):
                 out.append({"type": "text", "text": tok["raw"], "marks": [{"type": "code"}]})
@@ -325,10 +432,18 @@ try:
     content = _blocks(md(text))
 except ImportError:
     sys.stderr.write("jr: mistune not installed — comment sent as plain text. Install with: pip install mistune\n")
-    content = [
-        {"type": "paragraph", "content": [{"type": "text", "text": para.strip()}]}
-        for para in text.split("\n\n") if para.strip()
-    ]
+    # No token tree here, so mask fenced blocks and inline code spans by hand:
+    # a mention inside code stays literal on this path too.
+    _FENCE_RE = re.compile(r"^[ \t]{0,3}(?:```|~~~)[^\n]*\n.*?(?:^[ \t]{0,3}(?:```|~~~)[^\n]*$|\Z)", re.S | re.M)
+    _CODE_RE  = re.compile(r"`[^`\n]*`")
+    content = []
+    for para in text.split("\n\n"):
+        para = para.strip()
+        if not para:
+            continue
+        protected = [m.span() for m in _FENCE_RE.finditer(para)] + \
+                    [m.span() for m in _CODE_RE.finditer(para)]
+        content.append({"type": "paragraph", "content": _mention_nodes(para, protected)})
 if not content:
     sys.stderr.write("jr: empty comment body\n")
     sys.exit(3)
@@ -487,8 +602,13 @@ cmd_comment() {
     echo "Usage: jr comment <TICKET> [<TEXT> | --body-file <path> | -]" >&2; return 1
   fi
 
+  # Resolve @[name] / @email mentions first: an unresolvable mention must fail
+  # here, with nothing posted, instead of silently landing as plain text.
+  local mentions
+  mentions=$(JR_MD="$md" _jr_resolve_mentions) || return 1
+
   local body
-  body=$(JR_MD="$md" _jr_md_to_adf_body) || return 1
+  body=$(JR_MD="$md" JR_MENTIONS="$mentions" _jr_md_to_adf_body) || return 1
   _jr_api POST "/issue/$ticket/comment" "$body" > /dev/null \
     || { echo "jr: failed to add comment to $ticket" >&2; return 1; }
   echo "comment added to $ticket"
@@ -3113,6 +3233,9 @@ Commands:
   start       [TICKET]            Start work: reach In Progress in one hop, or via Ready when Jira blocks the direct jump (claims the ticket; handles CapEx)
   move        <TICKET> <STATUS>   Transition a ticket to a new status (moving to In Progress claims it for you; errors if owned by someone else)
   comment     <TICKET> [TEXT]     Add a comment (markdown → ADF); body via TEXT, --body-file <path>, or stdin
+                                  @[<name>] / @<email> mentions a user (case-insensitive name/email substring,
+                                  must match exactly one user; no match or several → error, nothing posted).
+                                  Other @ stays literal, as does any @ inside inline code or a fenced block.
   comments    [TICKET] [-N]       Show latest N comments (default 3), rendered — e.g. -5 for last 5
   resolve     [--force] [TICKET]  Move to review, then fill the review template comment from the current branch's PR (--force overwrites a filled one)
   approve     [--force] [--no-sql] [--no-jenkins] [TICKET]
