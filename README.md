@@ -101,7 +101,7 @@ new ticket — pipe it to `jq`
 | `fields [--project K] [--type "T"]` | List createable fields for a project + issue type (required first) with field ids and, for selects, option id/label pairs. No existing ticket needed. `--json` supported. |
 | `start [TICKET]` | Start work: reach In Progress in one hop, or via Ready when Jira blocks the direct jump. Claims the ticket; handles the CapEx gate. |
 | `move <TICKET> <STATUS>` | Transition a ticket (moving to In Progress claims it for you; errors if owned by someone else). |
-| `comment <TICKET> [TEXT]` | Add a comment. Markdown (headings, code, lists, bold, inline code) renders as native ADF. Body from `TEXT`, `--body-file <path>`, or stdin. `@[<name>]` / `@<email>` mentions a user — see [Mentions](#mentions). |
+| `comment <TICKET> [TEXT]` | Add a comment. Markdown (headings, code, lists, bold, inline code) renders as native ADF. Body from `TEXT`, `--body-file <path>`, or stdin. `@[<name>]` / `@<email>` mentions a user — see [Mentions](#mentions). Local images `![alt](path.png)` upload as attachments and show inline — see [Images](#images). |
 | `view [TICKET]` | Show a ticket's fields and full rendered description, plus its attachments (id, filename, type, size, download URL). `--json` carries them in an `attachments` array. |
 | `attachment <TICKET> <ID\|FILENAME> --output <PATH>` | Download one attachment (read-only — no upload/delete). Selector is the attachment id or its unique filename; see [Attachments](#attachments). |
 | `resolve [--force] [TICKET]` | Move to review, then fill the review template comment from the current branch's PR. |
@@ -135,6 +135,24 @@ through stdout — which is also what keeps `jr.ps1` from corrupting them.
 Missing selectors, ambiguous filenames, HTTP errors, and transfers that break
 mid-download all fail with a non-zero exit and leave no partial output file.
 Upload and delete are out of scope; manage those in the Jira UI.
+
+## Images
+
+`jr comment` embeds local images written with standard Markdown image syntax:
+
+```bash
+jr comment PROJ-123 --body-file report.md    # report.md contains ![kibana](./shot.png)
+```
+
+Each local image is uploaded as an attachment to the ticket and rendered inline
+in the comment at the image's real pixel dimensions (PNG, JPEG, GIF, WebP and
+BMP). Relative paths resolve against the `--body-file` directory, falling back
+to the current directory (current directory for TEXT/stdin). A missing or
+unreadable local image fails before anything is uploaded or posted, naming the
+path. Remote images (`![x](https://…)`) are left unchanged and never uploaded.
+Images inside inline code or fenced code blocks are ignored, and the rest of
+the Markdown — headings, tables, code blocks and text around the image —
+renders exactly as before.
 
 ## Mentions
 
