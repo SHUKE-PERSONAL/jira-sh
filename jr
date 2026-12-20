@@ -128,6 +128,60 @@ _jr_api_status() {
   fi
 }
 
+# v2 twin of _jr_api_status: the wiki-markup comment endpoint lives under
+# /rest/api/2, and a wiki comment containing !filename! is what makes Jira
+# resolve an uploaded attachment into an ADF media UUID.
+_jr_api_v2_status() {
+  local method=$1 path=$2 data=${3:-}
+  local url="$JIRA_BASE/rest/api/2$path"
+  local auth
+  auth=$(_jr_auth)
+  local args=(-s -w '\n%{http_code}' -X "$method"
+    -H "Authorization: Basic $auth"
+    -H "Content-Type: application/json"
+    -H "Accept: application/json")
+  if [[ -n "$data" ]]; then
+    printf '%s' "$data" | curl "${args[@]}" --data-binary @- "$url"
+  else
+    curl "${args[@]}" "$url"
+  fi
+}
+
+# Upload one file as an issue attachment (multipart). Jira requires the
+# X-Atlassian-Token: no-check header on this endpoint. Prints "<id>\t<filename>"
+# on success; a non-2xx or transport failure exits non-zero with the response.
+_jr_upload_attachment() {
+  local ticket=$1 file=$2
+  local url="$JIRA_BASE/rest/api/3/issue/$ticket/attachments"
+  local auth resp code body rc=0
+  auth=$(_jr_auth)
+  resp=$(curl -sS -w '\n%{http_code}' -X POST \
+    -H "Authorization: Basic $auth" \
+    -H "Accept: application/json" \
+    -H "X-Atlassian-Token: no-check" \
+    -F "file=@$file" "$url") || rc=$?
+  code=${resp##*$'\n'}; body=${resp%$'\n'*}
+  if [[ "$rc" != 0 || "$code" != 2* ]]; then
+    echo "jr: failed to upload $file (HTTP ${code:-000}${rc:+, curl exit $rc})" >&2
+    [[ -n "$body" ]] && echo "$body" >&2
+    return 1
+  fi
+  printf '%s' "$body" | python3 -c '
+import json, sys
+try:
+    a = json.load(sys.stdin)
+    if isinstance(a, list):
+        a = a[0] if a else {}
+    aid, name = a.get("id", ""), a.get("filename", "")
+    if not aid or not name:
+        raise ValueError("missing id or filename")
+    print("%s\t%s" % (aid, name))
+except Exception as exc:
+    print("jr: unexpected attachment upload response: %s" % exc, file=sys.stderr)
+    sys.exit(1)
+'
+}
+
 # POST a transition, reporting real failures. Some transitions enforce a
 # "Time Spent" validator; we then prompt for the time to log (0.1m is the
 # default if you just press Enter).
@@ -278,6 +332,130 @@ print(json.dumps(resolved))
 PYEOF
 }
 
+# Scan $JR_MD for markdown image references whose target is a local path
+# (remote URLs are left to the normal converter). Validates every local file
+# exists and reads its real pixel dimensions before anything is uploaded or
+# posted; prints JSON:
+#   {"images": [{"path": abs, "filename": ..., "width": N, "height": N,
+#                "targets": [<as-written>, ...]}, ...]}
+# Relative paths resolve against $JR_BODY_DIR (when --body-file was used) then
+# the current directory. Fenced blocks and inline code spans are skipped.
+_jr_scan_local_images() {
+  JR_MD="${JR_MD:-}" JR_BODY_DIR="${JR_BODY_DIR:-}" python3 <<'PYEOF'
+import json, os, re, struct, sys
+
+text = os.environ.get("JR_MD", "")
+body_dir = os.environ.get("JR_BODY_DIR", "")
+
+FENCE_RE = re.compile(r"^[ \t]{0,3}(?:```|~~~)[^\n]*\n.*?(?:^[ \t]{0,3}(?:```|~~~)[^\n]*$|\Z)", re.S | re.M)
+CODE_RE  = re.compile(r"`[^`\n]*`")
+IMAGE_RE = re.compile(r"!\[[^\]\n]*\]\(\s*(<[^>\n]+>|[^)\n]+?)\s*\)")
+
+def image_target(raw):
+    raw = raw.strip()
+    if raw.startswith("<") and raw.endswith(">"):
+        return raw[1:-1].strip()
+    m = re.match(r'^(.*?)\s+(?:"[^"\n]*"|\'[^\'\n]*\')$', raw)
+    return m.group(1).strip() if m else raw
+
+def is_remote(target):
+    return bool(re.match(r"^(?:[A-Za-z][A-Za-z0-9+.\-]*://|//|data:)", target))
+
+def dimensions(path):
+    with open(path, "rb") as f:
+        head = f.read(32)
+        if head[:8] == b"\x89PNG\r\n\x1a\n" and len(head) >= 24:
+            return struct.unpack(">II", head[16:24])
+        if head[:6] in (b"GIF87a", b"GIF89a") and len(head) >= 10:
+            return struct.unpack("<HH", head[6:10])
+        if head[:2] == b"\xff\xd8":
+            f.seek(2)
+            while True:
+                b = f.read(1)
+                if not b:
+                    break
+                if b != b"\xff":
+                    continue
+                marker = f.read(1)
+                while marker == b"\xff":
+                    marker = f.read(1)
+                if not marker:
+                    break
+                m = marker[0]
+                if m in (0xD8, 0xD9) or 0xD0 <= m <= 0xD7:
+                    continue
+                lb = f.read(2)
+                if len(lb) < 2:
+                    break
+                ln = struct.unpack(">H", lb)[0]
+                if m in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                    data = f.read(5)
+                    if len(data) >= 5:
+                        h, w = struct.unpack(">HH", data[1:5])
+                        return w, h
+                    break
+                f.seek(max(ln - 2, 0), 1)
+        if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+            f.seek(12)
+            while True:
+                hdr = f.read(8)
+                if len(hdr) < 8:
+                    break
+                cid, sz = hdr[:4], struct.unpack("<I", hdr[4:8])[0]
+                data = f.read(sz)
+                if cid == b"VP8X" and len(data) >= 10:
+                    return 1 + int.from_bytes(data[4:7], "little"), 1 + int.from_bytes(data[7:10], "little")
+                if cid == b"VP8 " and len(data) >= 10 and data[3:6] == b"\x9d\x01\x2a":
+                    return (int.from_bytes(data[6:8], "little") & 0x3FFF,
+                            int.from_bytes(data[8:10], "little") & 0x3FFF)
+                if cid == b"VP8L" and len(data) >= 5:
+                    bits = int.from_bytes(data[1:5], "little")
+                    return (bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1
+                if sz % 2:
+                    f.read(1)
+        if head[:2] == b"BM":
+            f.seek(0)
+            b = f.read(26)
+            if len(b) >= 26:
+                w, h = struct.unpack("<ii", b[18:26])
+                return abs(w), abs(h)
+    raise ValueError("unrecognized image format")
+
+literal = [m.span() for m in FENCE_RE.finditer(text)] + [m.span() for m in CODE_RE.finditer(text)]
+by_path, order = {}, []
+for m in IMAGE_RE.finditer(text):
+    if any(a <= m.start() < b for a, b in literal):
+        continue
+    target = image_target(m.group(1))
+    if not target or is_remote(target):
+        continue
+    p = os.path.expanduser(target)
+    candidates = [p] if os.path.isabs(p) else (
+        ([os.path.join(body_dir, p)] if body_dir else []) + [os.path.abspath(p)])
+    found = next((c for c in candidates if os.path.isfile(c)), None)
+    if not found:
+        sys.stderr.write("jr: image file not found: %s\n" % target)
+        sys.exit(1)
+    found = os.path.abspath(found)
+    if found not in by_path:
+        try:
+            w, h = dimensions(found)
+        except Exception as exc:
+            sys.stderr.write("jr: cannot read image dimensions from %s: %s\n" % (target, exc))
+            sys.exit(1)
+        if not w or not h:
+            sys.stderr.write("jr: invalid image dimensions in %s\n" % target)
+            sys.exit(1)
+        by_path[found] = {"path": found, "filename": os.path.basename(found),
+                          "width": int(w), "height": int(h), "targets": []}
+        order.append(found)
+    if target not in by_path[found]["targets"]:
+        by_path[found]["targets"].append(target)
+
+print(json.dumps({"images": [by_path[p] for p in order]}))
+PYEOF
+}
+
 # Convert the markdown in $JR_MD into a Jira comment body: {"body": <adf doc>}
 # on stdout. Reuses the general converter shape embedded in cmd_create/cmd_edit
 # (paragraphs, headings, fenced/indented codeBlock, inline code, strong/em with
@@ -297,6 +475,10 @@ try:
     _RESOLVED = json.loads(os.environ.get("JR_MENTIONS") or "{}")
 except ValueError:
     _RESOLVED = {}
+try:
+    _IMAGES = json.loads(os.environ.get("JR_IMAGES") or "{}")
+except ValueError:
+    _IMAGES = {}
 
 def _mention_nodes(text, protected=()):
     """Split text at resolved mention tokens: text, [mention,] text, ...
@@ -320,6 +502,38 @@ def _mention_nodes(text, protected=()):
     if pos < len(text):
         nodes.append({"type": "text", "text": text[pos:]})
     return nodes
+
+def _media_single(meta):
+    return {
+        "type": "mediaSingle",
+        "attrs": {"layout": "center", "width": 100},
+        "content": [{
+            "type": "media",
+            "attrs": {
+                "type": "file",
+                "id": meta.get("id", ""),
+                "collection": "",
+                "width": meta.get("width"),
+                "height": meta.get("height"),
+            },
+        }],
+    }
+
+def _para_blocks(nodes):
+    if not any(n.get("type") == "_jrImage" for n in nodes):
+        return [{"type": "paragraph", "content": nodes}] if nodes else []
+    out, chunk = [], []
+    for n in nodes:
+        if n.get("type") == "_jrImage":
+            if chunk:
+                out.append({"type": "paragraph", "content": chunk})
+                chunk = []
+            out.append(_media_single(n.get("attrs") or {}))
+        else:
+            chunk.append(n)
+    if chunk:
+        out.append({"type": "paragraph", "content": chunk})
+    return out
 
 def _inline(tokens):
     out = []
@@ -352,6 +566,13 @@ def _inline(tokens):
             out.extend(kids)
         elif t in ("linebreak", "softbreak"):
             out.append({"type": "hardBreak"})
+        elif t == "image":
+            url = (tok.get("attrs") or {}).get("url", "")
+            meta = _IMAGES.get(url) or _IMAGES.get(url.strip())
+            if meta:
+                out.append({"type": "_jrImage", "attrs": meta})
+            elif tok.get("raw"):
+                out.append({"type": "text", "text": tok["raw"]})
         elif tok.get("raw"):
             out.append({"type": "text", "text": tok["raw"]})
     return out
@@ -370,7 +591,7 @@ def _blocks(tokens):
         elif t in ("paragraph", "block_text"):
             c_nodes = _inline(tok.get("children", []))
             if c_nodes:
-                out.append({"type": "paragraph", "content": c_nodes})
+                out.extend(_para_blocks(c_nodes))
         elif t == "block_quote":
             inner = _blocks(tok.get("children", [])) or [{"type": "paragraph"}]
             out.append({"type": "blockquote", "content": inner})
@@ -398,7 +619,7 @@ def _blocks(tokens):
                         row_cells.append({
                             "type": "tableHeader",
                             "attrs": {},
-                            "content": [{"type": "paragraph", "content": inner}]
+                            "content": _para_blocks(inner)
                         })
                     rows.append({"type": "tableRow", "content": row_cells})
                 elif st == "table_body":
@@ -409,7 +630,7 @@ def _blocks(tokens):
                             row_cells.append({
                                 "type": "tableCell",
                                 "attrs": {},
-                                "content": [{"type": "paragraph", "content": inner}]
+                                "content": _para_blocks(inner)
                             })
                         rows.append({"type": "tableRow", "content": row_cells})
             if rows:
@@ -436,6 +657,20 @@ except ImportError:
     # a mention inside code stays literal on this path too.
     _FENCE_RE = re.compile(r"^[ \t]{0,3}(?:```|~~~)[^\n]*\n.*?(?:^[ \t]{0,3}(?:```|~~~)[^\n]*$|\Z)", re.S | re.M)
     _CODE_RE  = re.compile(r"`[^`\n]*`")
+    _IMAGE_RE = re.compile(r"!\[[^\]\n]*\]\(\s*(<[^>\n]+>|[^)\n]+?)\s*\)")
+    def _img_target(raw):
+        raw = raw.strip()
+        if raw.startswith("<") and raw.endswith(">"):
+            return raw[1:-1].strip()
+        m = re.match(r'^(.*?)\s+(?:"[^"\n]*"|\'[^\'\n]*\')$', raw)
+        return m.group(1).strip() if m else raw
+    def _seg_protected(protected, start, end):
+        res = []
+        for a, b in protected:
+            ia, ib = max(a, start), min(b, end)
+            if ia < ib:
+                res.append((ia - start, ib - start))
+        return res
     content = []
     for para in text.split("\n\n"):
         para = para.strip()
@@ -443,7 +678,26 @@ except ImportError:
             continue
         protected = [m.span() for m in _FENCE_RE.finditer(para)] + \
                     [m.span() for m in _CODE_RE.finditer(para)]
-        content.append({"type": "paragraph", "content": _mention_nodes(para, protected)})
+        hits = []
+        for m in _IMAGE_RE.finditer(para):
+            if any(a <= m.start() < b for a, b in protected):
+                continue
+            target = _img_target(m.group(1))
+            meta = _IMAGES.get(target) or _IMAGES.get(target.strip())
+            if meta:
+                hits.append((m.start(), m.end(), meta))
+        if not hits:
+            content.append({"type": "paragraph", "content": _mention_nodes(para, protected)})
+            continue
+        nodes, pos = [], 0
+        for s, e, meta in hits:
+            if s > pos:
+                nodes.extend(_mention_nodes(para[pos:s], _seg_protected(protected, pos, s)))
+            nodes.append({"type": "_jrImage", "attrs": meta})
+            pos = e
+        if pos < len(para):
+            nodes.extend(_mention_nodes(para[pos:], _seg_protected(protected, pos, len(para))))
+        content.extend(_para_blocks(nodes))
 if not content:
     sys.stderr.write("jr: empty comment body\n")
     sys.exit(3)
@@ -607,10 +861,107 @@ cmd_comment() {
   local mentions
   mentions=$(JR_MD="$md" _jr_resolve_mentions) || return 1
 
-  local body
-  body=$(JR_MD="$md" JR_MENTIONS="$mentions" _jr_md_to_adf_body) || return 1
-  _jr_api POST "/issue/$ticket/comment" "$body" > /dev/null \
-    || { echo "jr: failed to add comment to $ticket" >&2; return 1; }
+  # Preflight local markdown images too: a missing/unreadable file must fail
+  # before anything is uploaded or posted.
+  local body_dir="" images_json
+  if [[ -n "$body_file" ]]; then
+    body_dir=$(cd -- "$(dirname -- "$body_file")" 2>/dev/null && pwd)
+  fi
+  images_json=$(JR_MD="$md" JR_BODY_DIR="$body_dir" _jr_scan_local_images) || return 1
+
+  local -a img_paths=()
+  local rec_path
+  while IFS= read -r rec_path; do
+    [[ -n "$rec_path" ]] && img_paths+=("$rec_path")
+  done < <(printf '%s' "$images_json" | python3 -c '
+import json, sys
+for img in json.load(sys.stdin).get("images", []):
+    print(img["path"])
+')
+
+  if [[ ${#img_paths[@]} -eq 0 ]]; then
+    local body
+    body=$(JR_MD="$md" JR_MENTIONS="$mentions" _jr_md_to_adf_body) || return 1
+    _jr_api POST "/issue/$ticket/comment" "$body" > /dev/null \
+      || { echo "jr: failed to add comment to $ticket" >&2; return 1; }
+    echo "comment added to $ticket"
+    return 0
+  fi
+
+  # Upload every local image, then mint media UUIDs by posting a wiki-markup
+  # marker comment through v2 (!filename!) and reading its ADF back through v3.
+  local -a up_names=()
+  local i up
+  for i in "${!img_paths[@]}"; do
+    up=$(_jr_upload_attachment "$ticket" "${img_paths[$i]}") || return 1
+    up_names+=("${up#*$'\t'}")
+  done
+
+  local markers_json resp code cbody cid
+  markers_json=$(python3 -c '
+import json, sys
+print(json.dumps({"body": "\n\n".join("!%s!" % f for f in sys.argv[1:])}))
+' "${up_names[@]}")
+  resp=$(_jr_api_v2_status POST "/issue/$ticket/comment" "$markers_json")
+  code=${resp##*$'\n'}; cbody=${resp%$'\n'*}
+  if [[ ! "$code" =~ ^2 ]]; then
+    echo "jr: failed to bind images on $ticket (HTTP $code)" >&2
+    [[ -n "$cbody" ]] && echo "$cbody" >&2
+    return 1
+  fi
+  cid=$(printf '%s' "$cbody" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("id",""))' 2>/dev/null)
+  [[ -n "$cid" ]] || { echo "jr: unexpected comment response from $ticket" >&2; return 1; }
+
+  local cjson image_map
+  cjson=$(_jr_api GET "/issue/$ticket/comment/$cid") || {
+    _jr_api_status DELETE "/issue/$ticket/comment/$cid" >/dev/null 2>&1
+    echo "jr: failed to read back comment $cid on $ticket" >&2
+    return 1
+  }
+  image_map=$(printf '%s' "$cjson" | JR_IMAGES_META="$images_json" python3 -c '
+import json, os, sys
+meta = json.loads(os.environ["JR_IMAGES_META"])
+comment = json.load(sys.stdin)
+uuids = []
+def walk(n):
+    if isinstance(n, dict):
+        if n.get("type") == "media":
+            mid = (n.get("attrs") or {}).get("id")
+            if mid:
+                uuids.append(mid)
+        for v in n.values():
+            walk(v)
+    elif isinstance(n, list):
+        for v in n:
+            walk(v)
+walk(comment)
+imgs = meta.get("images", [])
+if len(uuids) != len(imgs):
+    sys.stderr.write("jr: expected %d media nodes from Jira, got %d\n" % (len(imgs), len(uuids)))
+    sys.exit(1)
+mapping = {}
+for img, uid in zip(imgs, uuids):
+    for t in img.get("targets", []):
+        mapping[t] = {"id": uid, "width": img["width"], "height": img["height"]}
+print(json.dumps(mapping))
+') || {
+    _jr_api_status DELETE "/issue/$ticket/comment/$cid" >/dev/null 2>&1
+    return 1
+  }
+
+  local final_body
+  final_body=$(JR_MD="$md" JR_MENTIONS="$mentions" JR_IMAGES="$image_map" _jr_md_to_adf_body) || {
+    _jr_api_status DELETE "/issue/$ticket/comment/$cid" >/dev/null 2>&1
+    return 1
+  }
+  resp=$(_jr_api_status PUT "/issue/$ticket/comment/$cid" "$final_body")
+  code=${resp##*$'\n'}; cbody=${resp%$'\n'*}
+  if [[ ! "$code" =~ ^2 ]]; then
+    _jr_api_status DELETE "/issue/$ticket/comment/$cid" >/dev/null 2>&1
+    echo "jr: failed to finalize comment on $ticket (HTTP $code)" >&2
+    [[ -n "$cbody" ]] && echo "$cbody" >&2
+    return 1
+  fi
   echo "comment added to $ticket"
 }
 
@@ -3236,6 +3587,9 @@ Commands:
                                   @[<name>] / @<email> mentions a user (case-insensitive name/email substring,
                                   must match exactly one user; no match or several → error, nothing posted).
                                   Other @ stays literal, as does any @ inside inline code or a fenced block.
+                                  Local images ![alt](path.png) upload as attachments and render inline at
+                                  their real pixel size; a missing file errors before posting. Remote URLs
+                                  are left unchanged.
   comments    [TICKET] [-N]       Show latest N comments (default 3), rendered — e.g. -5 for last 5
   resolve     [--force] [TICKET]  Move to review, then fill the review template comment from the current branch's PR (--force overwrites a filled one)
   approve     [--force] [--no-sql] [--no-jenkins] [TICKET]
