@@ -162,7 +162,9 @@ _jr_upload_attachment() {
     -F "file=@$file" "$url") || rc=$?
   code=${resp##*$'\n'}; body=${resp%$'\n'*}
   if [[ "$rc" != 0 || "$code" != 2* ]]; then
-    echo "jr: failed to upload $file (HTTP ${code:-000}${rc:+, curl exit $rc})" >&2
+    local reason="HTTP ${code:-000}"
+    [[ "$rc" != 0 ]] && reason+=", curl exit $rc"
+    echo "jr: failed to upload $file ($reason)" >&2
     [[ -n "$body" ]] && echo "$body" >&2
     return 1
   fi
@@ -338,14 +340,25 @@ PYEOF
 # posted; prints JSON:
 #   {"images": [{"path": abs, "filename": ..., "width": N, "height": N,
 #                "targets": [<as-written>, ...]}, ...]}
-# Relative paths resolve against $JR_BODY_DIR (when --body-file was used) then
-# the current directory. Fenced blocks and inline code spans are skipped.
+# Relative paths resolve against the --body-file directory (JR_BODY_FILE, or
+# the shell-derived JR_BODY_DIR) then the current directory. Fenced blocks and
+# inline code spans are skipped.
 _jr_scan_local_images() {
-  JR_MD="${JR_MD:-}" JR_BODY_DIR="${JR_BODY_DIR:-}" python3 <<'PYEOF'
+  JR_MD="${JR_MD:-}" JR_BODY_DIR="${JR_BODY_DIR:-}" JR_BODY_FILE="${JR_BODY_FILE:-}" python3 <<'PYEOF'
 import json, os, re, struct, sys
 
 text = os.environ.get("JR_MD", "")
 body_dir = os.environ.get("JR_BODY_DIR", "")
+body_file = os.environ.get("JR_BODY_FILE", "")
+if body_file:
+    # Native Python knows the real directory of the body file even when the
+    # shell's pwd is a POSIX /c/... path (Git Bash on Windows).
+    try:
+        bdir = os.path.dirname(os.path.abspath(os.path.expanduser(body_file)))
+        if os.path.isdir(bdir):
+            body_dir = bdir
+    except OSError:
+        pass
 
 FENCE_RE = re.compile(r"^[ \t]{0,3}(?:```|~~~)[^\n]*\n.*?(?:^[ \t]{0,3}(?:```|~~~)[^\n]*$|\Z)", re.S | re.M)
 CODE_RE  = re.compile(r"`[^`\n]*`")
@@ -586,7 +599,15 @@ def _blocks(tokens):
         elif t == "heading":
             lvl = min(6, (tok.get("attrs") or {}).get("level", 1))
             c_nodes = _inline(tok.get("children", []))
-            if c_nodes:
+            if any(n.get("type") == "_jrImage" for n in c_nodes):
+                # mediaSingle is a block node and cannot sit inside a heading:
+                # keep the heading text and emit the images as sibling blocks.
+                head = [n for n in c_nodes if n.get("type") != "_jrImage"]
+                if head:
+                    out.append({"type": "heading", "attrs": {"level": lvl}, "content": head})
+                out.extend(_media_single(n.get("attrs") or {}) for n in c_nodes
+                           if n.get("type") == "_jrImage")
+            elif c_nodes:
                 out.append({"type": "heading", "attrs": {"level": lvl}, "content": c_nodes})
         elif t in ("paragraph", "block_text"):
             c_nodes = _inline(tok.get("children", []))
@@ -866,8 +887,12 @@ cmd_comment() {
   local body_dir="" images_json
   if [[ -n "$body_file" ]]; then
     body_dir=$(cd -- "$(dirname -- "$body_file")" 2>/dev/null && pwd)
+    # Git Bash's pwd is /c/..., which native Windows Python cannot open.
+    if [[ -n "$body_dir" ]] && command -v cygpath >/dev/null 2>&1; then
+      body_dir=$(cygpath -w "$body_dir" 2>/dev/null || printf '%s' "$body_dir")
+    fi
   fi
-  images_json=$(JR_MD="$md" JR_BODY_DIR="$body_dir" _jr_scan_local_images) || return 1
+  images_json=$(JR_MD="$md" JR_BODY_DIR="$body_dir" JR_BODY_FILE="$body_file" _jr_scan_local_images) || return 1
 
   local -a img_paths=()
   local rec_path
